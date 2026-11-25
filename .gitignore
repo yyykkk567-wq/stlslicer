@@ -1,0 +1,42 @@
+# Build directories
+build/
+build-*/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+*.ninja
+.ninja_*
+
+# Qt Creator / IDE local user settings
+CMakeLists.txt.user*
+*.pro.user*
+.qtc_clangd/
+.qtcreator/
+.vscode/
+.vs/
+.idea/
+compile_commands.json
+
+# Compiled binaries & objects
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.pdb
+*.ilk
+
+# Runtime & CLI test outputs
+slice_output/
+section_loops.csv
+section_contours.csv
+
+# OS artifacts
+.DS_Store
+Thumbs.db
