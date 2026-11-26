@@ -1002,7 +1002,8 @@ static std::vector<SliceLayer> runSliceCore(
     // 多核并发逐层切片（动态任务窃取：各层只读共享 grid/baseBlade，每线程独占 QueryScratch）
     layers.resize(steps);
     const unsigned int hw = std::thread::hardware_concurrency();
-    const int numWorkers = std::max(1, std::min<int>(steps, hw > 0 ? int(hw) : 4));
+    const int reqThreads = (options.numThreads > 0) ? options.numThreads : (hw > 0 ? int(hw) : 4);
+    const int numWorkers = std::max(1, std::min<int>(steps, reqThreads));
 
     std::atomic<int> nextLayer{0};
     std::atomic<int> completedCount{0};
@@ -1276,51 +1277,128 @@ AutoBladeResult generateAutoConformingBlade(
         }
     }
 
-    // 阶段 B：阻尼双调和松弛（Δ²Z = 0），严格保持二次曲面（球冠、马鞍面、圆柱）在孔内的真实曲率
-    const double damp = 0.25;
-    std::vector<double> Znext = Z;
-    for (int iter = 0; iter < 60; ++iter) {
-        for (int j = 0; j <= ny; ++j) {
-            for (int i = 0; i <= nx; ++i) {
-                const int k = idx(i, j);
-                if (topValid[k]) {
-                    Znext[k] = Z[k];
-                    continue;
-                }
-                if (i >= 2 && i <= nx - 2 && j >= 2 && j <= ny - 2) {
-                    const double s4 = Z[idx(i - 1, j)] + Z[idx(i + 1, j)]
-                                    + Z[idx(i, j - 1)] + Z[idx(i, j + 1)];
-                    const double sd = Z[idx(i - 1, j - 1)] + Z[idx(i + 1, j - 1)]
-                                    + Z[idx(i - 1, j + 1)] + Z[idx(i + 1, j + 1)];
-                    const double s2 = Z[idx(i - 2, j)] + Z[idx(i + 2, j)]
-                                    + Z[idx(i, j - 2)] + Z[idx(i, j + 2)];
-                    const double zBih = (8.0 * s4 - 2.0 * sd - s2) / 20.0;
-                    Znext[k] = (1.0 - damp) * Z[k] + damp * zBih;
-                } else {
-                    // 边界线性斜率外推，防止边缘角点卷边
-                    double est = Z[k];
-                    if (i == 0 && nx >= 2)       est = 2.0 * Z[idx(1, j)] - Z[idx(2, j)];
-                    else if (i == nx && nx >= 2) est = 2.0 * Z[idx(nx - 1, j)] - Z[idx(nx - 2, j)];
-                    else if (j == 0 && ny >= 2)  est = 2.0 * Z[idx(i, 1)] - Z[idx(i, 2)];
-                    else if (j == ny && ny >= 2) est = 2.0 * Z[idx(i, ny - 1)] - Z[idx(i, ny - 2)];
-                    Znext[k] = (1.0 - damp) * Z[k] + damp * est;
-                }
-            }
-        }
-        Z.swap(Znext);
-    }
+    // 阶段 B：无矩阵共轭梯度（Matrix-Free CG）双调和极小化（min 0.5 * ||Δ_h Z||^2，固定 topValid 节点）
+    // 对任意二次曲面（球冠、双曲马鞍面、圆柱壳），孔内精确再现真实曲率而无调和塌陷
+    {
+        const double hAvg = 0.5 * (dx + dy);
+        const double wx = (dx > 1e-9) ? (hAvg * hAvg) / (dx * dx) : 1.0;
+        const double wy = (dy > 1e-9) ? (hAvg * hAvg) / (dy * dy) : 1.0;
+        const double wb = 0.25;     // 边界 3 阶差分权重，保证外边界与角点满秩且不破坏二次多项式
+        const double reg = 1e-10;   // 极小正则项，防止无约束退化网格出现奇异
 
-    // 阶段 C：轻度全局光顺（2 轮），消除局部网格离散阶梯噪声
-    for (int s = 0; s < 2; ++s) {
-        Znext = Z;
-        for (int j = 1; j < ny; ++j) {
-            for (int i = 1; i < nx; ++i) {
-                const double avg = 0.25 * (Z[idx(i - 1, j)] + Z[idx(i + 1, j)]
-                                         + Z[idx(i, j - 1)] + Z[idx(i, j + 1)]);
-                Znext[idx(i, j)] = 0.80 * Z[idx(i, j)] + 0.20 * avg;
+        std::vector<int> unknownIdx;
+        unknownIdx.reserve(res.inpaintedCells);
+        for (int k = 0; k < nNodes; ++k) {
+            if (!topValid[k]) unknownIdx.push_back(k);
+        }
+
+        if (!unknownIdx.empty()) {
+            std::vector<double> lap(nNodes, 0.0);
+            std::vector<double> rhs(nNodes, 0.0);
+            std::vector<double> rVec(nNodes, 0.0);
+            std::vector<double> pVec(nNodes, 0.0);
+            std::vector<double> ApVec(nNodes, 0.0);
+
+            // 计算 A * v = (D^T D + reg * I_unk) * v（clampKnown=true 时将 topValid 视为 0 扰动，计算线性算子 A*p）
+            auto applyD = [&](const std::vector<double>& v, std::vector<double>& outInterior) {
+                for (int j = 1; j < ny; ++j) {
+                    const int rowOff = j * cols;
+                    for (int i = 1; i < nx; ++i) {
+                        const int k = rowOff + i;
+                        outInterior[k] = wx * (v[k - 1] - 2.0 * v[k] + v[k + 1])
+                                       + wy * (v[k - cols] - 2.0 * v[k] + v[k + cols]);
+                    }
+                }
+            };
+
+            auto applyDT = [&](const std::vector<double>& lVal, const std::vector<double>& vSrc,
+                               std::vector<double>& outGrad, bool zeroKnown) {
+                std::fill(outGrad.begin(), outGrad.end(), 0.0);
+                const double wCenter = -2.0 * (wx + wy);
+                for (int j = 1; j < ny; ++j) {
+                    const int rowOff = j * cols;
+                    for (int i = 1; i < nx; ++i) {
+                        const int k = rowOff + i;
+                        const double lv = lVal[k];
+                        outGrad[k - 1]    += wx * lv;
+                        outGrad[k + 1]    += wx * lv;
+                        outGrad[k - cols] += wy * lv;
+                        outGrad[k + cols] += wy * lv;
+                        outGrad[k]        += wCenter * lv;
+                    }
+                }
+                // 外网格边界（含 4 角点）3 阶/1 阶光滑正则，确保二次曲面无边角卷翘
+                auto addBdy3 = [&](int k0, int k1, int k2, int k3) {
+                    const double d3 = vSrc[k0] - 3.0 * vSrc[k1] + 3.0 * vSrc[k2] - vSrc[k3];
+                    const double g = wb * wb * d3;
+                    outGrad[k0] += g;
+                    outGrad[k1] -= 3.0 * g;
+                    outGrad[k2] += 3.0 * g;
+                    outGrad[k3] -= g;
+                };
+                if (nx >= 3) {
+                    for (int j = 0; j <= ny; ++j) {
+                        if (!topValid[idx(0, j)])  addBdy3(idx(0, j), idx(1, j), idx(2, j), idx(3, j));
+                        if (!topValid[idx(nx, j)]) addBdy3(idx(nx, j), idx(nx - 1, j), idx(nx - 2, j), idx(nx - 3, j));
+                    }
+                }
+                if (ny >= 3) {
+                    for (int i = 0; i <= nx; ++i) {
+                        if (!topValid[idx(i, 0)])  addBdy3(idx(i, 0), idx(i, 1), idx(i, 2), idx(i, 3));
+                        if (!topValid[idx(i, ny)]) addBdy3(idx(i, ny), idx(i, ny - 1), idx(i, ny - 2), idx(i, ny - 3));
+                    }
+                }
+                for (int k : unknownIdx) {
+                    outGrad[k] += reg * vSrc[k];
+                }
+                if (zeroKnown) {
+                    for (int k = 0; k < nNodes; ++k) {
+                        if (topValid[k]) outGrad[k] = 0.0;
+                    }
+                }
+            };
+
+            // 初始梯度 grad = D^T D Z，取负方向作为 CG 初值 r_0 = -grad（求解 Z + delta）
+            applyD(Z, lap);
+            applyDT(lap, Z, rhs, true);
+
+            double rr = 0.0;
+            for (int k : unknownIdx) {
+                rVec[k] = -rhs[k];
+                pVec[k] = rVec[k];
+                rr += rVec[k] * rVec[k];
+            }
+
+            const double rr0 = rr;
+            const int maxCgIters = std::min(600, std::max(300, (nx + ny) * 4));
+            if (rr0 > 1e-20) {
+                for (int iter = 0; iter < maxCgIters; ++iter) {
+                    applyD(pVec, lap);
+                    applyDT(lap, pVec, ApVec, true);
+
+                    double pAp = 0.0;
+                    for (int k : unknownIdx) {
+                        pAp += pVec[k] * ApVec[k];
+                    }
+                    if (pAp <= 1e-30) break;
+
+                    const double alpha = rr / pAp;
+                    double rrNext = 0.0;
+                    for (int k : unknownIdx) {
+                        Z[k]    += alpha * pVec[k];
+                        rVec[k] -= alpha * ApVec[k];
+                        rrNext  += rVec[k] * rVec[k];
+                    }
+                    if (rrNext <= 1e-16 * std::max(1.0, rr0)) break;
+
+                    const double beta = rrNext / rr;
+                    for (int k : unknownIdx) {
+                        pVec[k] = rVec[k] + beta * pVec[k];
+                    }
+                    rr = rrNext;
+                }
             }
         }
-        Z.swap(Znext);
     }
 
     // 4. 生成规则协调无孔三角网格（交替对角线提升各向同性）

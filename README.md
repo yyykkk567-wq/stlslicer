@@ -29,10 +29,10 @@ Unlike conventional planar slicers that produce severe stair-stepping artifacts 
 - **Two-Pass Flat CSR `UniformGrid` & Angle-Weighted Pseudo-Normal SDF (`slicer`)**
   - Two-pass prefix-sum **Compressed Sparse Row (CSR)** contiguous spatial index (`cellStart` + `cellTris`), eliminating nested heap allocations and maximizing CPU L1/L2 cache locality.
   - Precomputed face/edge/vertex **angle-weighted pseudo-normals** (Bærentzen & Aanæs), eliminating inside/outside SDF sign ambiguity along sharp hole rims.
-  - Shell-layer lower-bound pruning + **`O(1)` versioned timestamp deduplication (`triStamp`)** (zero `memset` overhead) + C++17 atomic work-stealing multithreading (**16.2× speedup**: `7.40 s → 0.46 s`).
-- **T-Junction-Free Conformal Clipping & Biharmonic Auto-Blade (`slicer`, `mesh_utils`)**
+  - Shell-layer lower-bound pruning + **`O(1)` versioned timestamp deduplication (`triStamp`)** (zero `memset` overhead) + configurable C++17 atomic work-stealing multithreading (`SliceOptions::numThreads`, **16.2× speedup**: `7.40 s → 0.46 s`).
+- **T-Junction-Free Conformal Clipping & Matrix-Free CG Biharmonic Auto-Blade (`slicer`, `mesh_utils`)**
   - Coordinated pre-refinement + **Red-Green conforming local subdivision** + shared-edge cached **Marching Triangles** zero-isosurface clipping + mid-layer sampling, eliminating T-junction cracks and missing micro-holes.
-  - Single-model **Biharmonic (`Δ²Z = 0`, 13-point finite-difference stencil)** envelope height-field inpainting that automatically generates smooth, hole-free conformal tool surfaces in **~8 ms** (thickness estimation error `≤ 0.02 mm`).
+  - Single-model **Matrix-Free Conjugate Gradient (CG) biharmonic energy minimization (`min 0.5 ||Δ_h Z||²`, 13-point finite-difference stencil)** envelope height-field inpainting that automatically generates smooth, hole-free conformal tool surfaces in **~3–8 ms**—eliminating large-hole harmonic sag (**99.5% RMSE reduction** on a 16 mm hole, thickness estimation error `≤ 0.02 mm`).
 - **Qt6 / OpenGL Visualization & 1 GUI + 5 CLI Toolchain**
   - Custom GLSL Blinn-Phong shader + static VBO batching + 4× MSAA 3D viewport (`glwidget`).
   - 2D ray-casting parity contour nesting (`outer` boundary vs. interior `hole` classification), unified world-coordinate STL/CSV export, and one-click process handoff to **[Conformal Planner](https://github.com/yyykkk567-wq/conformal-planner)**.
@@ -119,10 +119,10 @@ cmake --build build --parallel
 2. **两遍压缩扁平 CSR `UniformGrid` 与角度加权伪法向 SDF（`slicer`）**
    - 构建仅含 `cellStart` 与 `cellTris` 两块连续内存的扁平 CSR 空间索引，最大化 CPU 缓存行命中率；
    - 预计算面/边/顶点**内角加权伪法向（Angle-Weighted Pseudo-Normals）**，根除孔边尖锐折角处的内外符号歧义；
-   - 结合纯外壳层距离下界剪枝、**`triStamp` 免 `memset` 时间戳 `O(1)` 判重**与 C++17 原子任务窃取多核并发，快速模式由 **7.40 s 提速至 0.46 s（16.2 倍）**。
-3. **无 T-junction 协调细分裁剪与双调和自动共形制刀（`slicer`、`mesh_utils`）**
+   - 结合纯外壳层距离下界剪枝、**`triStamp` 免 `memset` 时间戳 `O(1)` 判重**与可配线程数（`SliceOptions::numThreads`）的 C++17 原子任务窃取多核并发，快速模式由 **7.40 s 提速至 0.46 s（16.2 倍）**。
+3. **无 T-junction 协调细分裁剪与无矩阵 CG 双调和自动共形制刀（`slicer`、`mesh_utils`）**
    - 提出**协调预细化 + 边界 Red-Green 局部加密 + 共享边哈希缓存 Marching Triangles 零等值面裁剪 + 半层中面采样**，彻底消除粗刀片漏孔、T-junction 悬空裂缝与顶底面弦高缺口；
-   - 研发基于包络高度场与 **13 点差分双调和方程（`Δ²Z = 0`）** 保曲率补洞的单模型自动共形制刀算法（**~8 ms** 收敛，壁厚自动估算精度 `0.02 mm`）。
+   - 研发基于包络高度场与 **无矩阵共轭梯度（Matrix-Free CG）双调和极小化（`min 0.5 ||Δ_h Z||²`，13 点差分）** 保曲率补洞的单模型自动共形制刀算法（**~3–8 ms** 收敛，彻底消除大孔拉普拉斯塌陷，16 mm 大孔 **RMSE 降幅 99.5%**，壁厚自动估算精度 `≤ 0.02 mm`）。
 4. **跨几何通用压测指标（`test_models/generality_suite`）**
 
 | 测试几何模型 | 面片数 | 理论特征 | 自适应切片耗时 (6 层) | 每层外环 / 检出内孔 |

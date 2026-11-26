@@ -44,6 +44,7 @@ struct SliceOptions {
     double surfaceEps      = 1e-3;   // 贴表面判定余量 (mm)
     double sliverAreaMin   = 1e-12;  // 退化三角形最小面积 (mm^2)
     double sliverAspectMax = 1e9;    // 长宽比阈值（默认放开，避免共形栅格化产生假孔）
+    int    numThreads      = 0;      // 并行工作线程数（0=自动按硬件核心数调度；>0=指定线程数）
 };
 
 /// 进度与取消回调
